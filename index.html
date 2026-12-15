@@ -610,7 +610,7 @@ function showModal(html) {
 }
 function closeModal() { document.getElementById("modal-root").innerHTML = ""; }
 function topbar(title) {
-  return '<div class="topbar"><button type="button" class="back" data-action="home">← 回首頁</button>' +
+  return '<div class="topbar" id="page-top"><button type="button" class="back" data-action="home">← 回首頁</button>' +
     '<span class="ttl">' + esc(title) + "</span></div>";
 }
 function chipFor(item) {
@@ -655,7 +655,28 @@ function answerDetailHtml(item, options, chosen) {
     '<div class="explain">💡 ' + esc(item.explanation) + "</div>" +
     (options ? otherOptionsHtml(item, options, chosen) : "");
 }
-function scrollTop() { window.scrollTo(0, 0); }
+/* 回到頁面最上方（題目開頭）。
+   只用 window.scrollTo 在某些手機外框／iframe 裡只捲到內層，
+   畫面還是停在詳解的位置、要自己往上滑；所以同時把頁首元素
+   scrollIntoView，讓外層捲動也跟著回到題目，並在版面完成後再補一次。 */
+function scrollTop() {
+  var jump = function () {
+    var top = document.getElementById("page-top") || app;
+    if (top && top.scrollIntoView) {
+      try { top.scrollIntoView({ block: "start", behavior: "auto" }); }
+      catch (e) { top.scrollIntoView(); }
+    }
+    window.scrollTo(0, 0);
+    if (document.documentElement) document.documentElement.scrollTop = 0;
+    if (document.body) document.body.scrollTop = 0;
+  };
+  jump();
+  if (window.requestAnimationFrame) {
+    window.requestAnimationFrame(function () { window.requestAnimationFrame(jump); });
+  }
+  /* iOS 有時在版面重排後把捲動位置拉回原處，稍晚再補一次確保停在題目開頭。 */
+  setTimeout(jump, 80);
+}
 
 /* ---------- views ---------- */
 function render() {
