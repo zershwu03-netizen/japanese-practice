@@ -166,17 +166,14 @@
   .bar.dual>i.mastered{background:var(--good)}
   .legend{display:flex;gap:1rem;flex-wrap:wrap;color:var(--dim);font-size:.88rem;margin:.35rem 0 .2rem}
   .legend .sw{display:inline-block;width:1rem;height:.7rem;border-radius:4px;vertical-align:middle;margin-right:.3rem}
-  .soundrow{display:flex;align-items:center;gap:.8rem;width:100%;text-align:left;
-    background:var(--surface);border:2px solid var(--accent);border-radius:var(--radius);
-    box-shadow:var(--shadow);padding:.9rem 1rem;min-height:4.2rem;margin:.85rem 0}
-  .soundrow .t{font-size:1.12rem;font-weight:800}
-  .soundrow .s{color:var(--dim);font-size:.88rem}
-  .switch{margin-left:auto;flex:none;width:4.2rem;height:2.4rem;border-radius:999px;
-    background:var(--border);position:relative;transition:background .2s}
-  .switch::after{content:"";position:absolute;top:.25rem;left:.25rem;width:1.9rem;height:1.9rem;
-    border-radius:50%;background:#fff;box-shadow:var(--shadow);transition:left .2s}
-  .switch.on{background:var(--good)}
-  .switch.on::after{left:2.05rem}
+  .homerow{display:flex;align-items:flex-start;gap:.6rem}
+  .homerow h1{flex:1}
+  .soundicon{flex:none;width:3.1rem;height:3.1rem;border-radius:50%;
+    border:2px solid var(--border);background:var(--surface);
+    font-size:1.35rem;line-height:1;display:flex;align-items:center;justify-content:center;
+    box-shadow:var(--shadow)}
+  .soundicon.off{opacity:.55}
+  .topbar .soundicon{margin-left:auto;width:2.9rem;height:2.9rem;font-size:1.25rem}
   details.help{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
     padding:.4rem 1rem;margin:.85rem 0}
   details.help summary{font-size:1.08rem;font-weight:800;padding:.7rem 0;cursor:pointer;list-style:none}
@@ -700,28 +697,36 @@ function playFeedbackSound(correct) {
     if (!AC) return;
     if (!feedbackCtx) feedbackCtx = new AC();
     var ctx = feedbackCtx;
-    if (ctx.state === "suspended") ctx.resume();
-    var notes = correct ? [1046, 1568] : [262, 196];
-    notes.forEach(function (freq, i) {
-      var osc = ctx.createOscillator(), gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.value = freq;
-      var start = ctx.currentTime + i * 0.11;
-      gain.gain.setValueAtTime(correct ? 0.14 : 0.11, start);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.2);
-      osc.connect(gain); gain.connect(ctx.destination);
-      osc.start(start); osc.stop(start + 0.22);
-    });
+    function schedule() {
+      /* 答對：高音上揚叮（1046→1568Hz）；答錯：低音下沉（330→220Hz）、
+         音量更大、拉更長，兩種聲音一聽就分得出來。 */
+      var notes = correct ? [1046, 1568] : [330, 220];
+      notes.forEach(function (freq, i) {
+        var osc = ctx.createOscillator(), gain = ctx.createGain();
+        osc.type = correct ? "sine" : "triangle";
+        osc.frequency.value = freq;
+        var start = ctx.currentTime + i * (correct ? 0.11 : 0.16);
+        var dur = correct ? 0.2 : 0.32;
+        gain.gain.setValueAtTime(correct ? 0.14 : 0.2, start);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(start); osc.stop(start + dur + 0.02);
+      });
+    }
+    /* iOS 第一次播放時 AudioContext 常是 suspended，要等 resume 完成
+       再排音，否則聲音會被吞掉（答錯聽不到常是這個原因）。 */
+    if (ctx.state === "suspended") {
+      var pr = ctx.resume();
+      if (pr && pr.then) pr.then(schedule); else schedule();
+    } else schedule();
   } catch (e) { /* 音效只是輔助，失敗不能擋作答 */ }
 }
-function soundFxRowHtml() {
-  return '<button type="button" class="soundrow" data-action="toggle-soundfx" ' +
-    'role="switch" aria-checked="' + !!state.soundFx + '" ' +
-    'aria-label="答對答錯音效，目前' + (state.soundFx ? "開" : "關") + '">' +
-    '<span style="font-size:1.6rem">' + (state.soundFx ? "🔔" : "🔕") + "</span>" +
-    '<span><span class="t">答對答錯音效：' + (state.soundFx ? "開" : "關") + "</span><br>" +
-    '<span class="s">答對叮一聲、答錯低兩聲。點這裡開關（打開會試聽一聲）</span></span>' +
-    '<span class="switch' + (state.soundFx ? " on" : "") + '"></span></button>';
+function soundIconHtml() {
+  return '<button type="button" class="soundicon' + (state.soundFx ? "" : " off") +
+    '" data-action="toggle-soundfx" role="switch" aria-checked="' + !!state.soundFx +
+    '" aria-label="答對答錯音效，目前' + (state.soundFx ? "開" : "關") +
+    '，點一下' + (state.soundFx ? "關閉" : "開啟並試聽") + '" title="答對答錯音效">' +
+    (state.soundFx ? "🔔" : "🔕") + "</button>";
 }
 
 /* ---------- backup / restore ---------- */
@@ -780,7 +785,7 @@ function showModal(html) {
 function closeModal() { document.getElementById("modal-root").innerHTML = ""; }
 function topbar(title) {
   return '<div class="topbar" id="page-top"><button type="button" class="back" data-action="home">← 回首頁</button>' +
-    '<span class="ttl">' + esc(title) + "</span></div>";
+    '<span class="ttl">' + esc(title) + "</span>" + soundIconHtml() + "</div>";
 }
 function chipFor(item) {
   var st = statusOf(item.id);
@@ -944,13 +949,13 @@ function renderHome() {
       sec.label + " " + done + "/" + ids.length + "</span>";
   }).join("");
   app.innerHTML =
-    "<h1>今天也來練一點日文 🇯🇵</h1>" +
+    '<div class="homerow"><h1>今天也來練一點日文 🇯🇵</h1>' + soundIconHtml() + "</div>" +
     '<p class="dim">' + fmtDate(today()) +
     (s.streak > 0 ? "・🔥 連續練習 " + s.streak + " 天" : "") + "</p>" +
     storageWarn +
     '<div class="compactnotice">🔊 聽發音前先檢查：iPhone 靜音關掉、音量調大。</div>' +
     '<section class="card"><h2>今天的練習（縮小版 JLPT 考程）</h2>' +
-      '<p class="dim">言語知識 → 閱讀 → 聽力，各 3 題共 15 題，不計時。</p>' +
+      '<p class="dim">言語知識 9 題 → 閱讀 3 題 → 聽力 3 題，共 15 題，不計時。</p>' +
       '<div class="secchips">' + secChips + "</div>" +
       '<div class="bar" role="progressbar" aria-valuenow="' + dAns + '" aria-valuemin="0" aria-valuemax="15">' +
       '<i style="width:' + Math.round(dAns / 15 * 100) + '%"></i></div>' +
@@ -958,7 +963,7 @@ function renderHome() {
       (dDone ? "，今天答對 " + correctCount(daily) + " 題 🎉" : "") + "</p>" +
       '<button type="button" class="btn" data-action="' + primaryAction + '">' + primary + "</button>" +
       (dDone ? '<button type="button" class="btn ghost" style="margin-top:.6rem" data-action="review-daily">看今天做過的題目</button>' : "") +
-    "</section>" + soundFxRowHtml() +
+    "</section>" +
     '<div class="stats">' +
       '<div class="stat"><div class="n">' + s.todayAnswered + '</div><div class="l">今天答了幾題</div></div>' +
       '<div class="stat"><div class="n">' + s.mastered + '</div><div class="l">已熟練（共 ' +
@@ -1244,7 +1249,7 @@ function renderRecords() {
       '<button type="button" class="btn ' + (state.autoAudio ? "" : "ghost") + '" data-action="toggle-audio" aria-pressed="' + state.autoAudio + '">' +
       (state.autoAudio ? "🔊 答完自動唸發音：開" : "🔇 答完自動唸發音：關") + "</button>" +
       '<p class="dim small">關掉後，答完點「聽發音」按鈕一樣可以聽。聽力對話不會自動重播，要聽點「再聽一次」。</p>' +
-      "</section>" + soundFxRowHtml() +
+      "</section>" +
     '<section class="card"><h2>💾 備份紀錄（JSON 檔）</h2>' +
       '<p>平常練習不用備份：進度會自動存在這支手機裡，關掉重開、隔天打開都還在，可以接著練。</p>' +
       '<p>JSON 備份是<strong>換手機或清除瀏覽紀錄時</strong>還原用的，那種情況紀錄才會不見。</p>' +
@@ -1406,7 +1411,7 @@ document.addEventListener("click", function (ev) {
       /* 答完自動唸發音（聽力不自動重播整段對話、閱讀不自動唸整篇，
          要聽點詳解裡的按鈕）；音效先響，發音稍晚一點才不打架。 */
       if (state.autoAudio && item.kind !== "listening" && item.kind !== "reading") {
-        if (state.soundFx) setTimeout(function () { playAudio(item.id); }, 380);
+        if (state.soundFx) setTimeout(function () { playAudio(item.id); }, wasCorrect ? 380 : 650);
         else playAudio(item.id);
       }
       var nb = document.getElementById("next-btn");
