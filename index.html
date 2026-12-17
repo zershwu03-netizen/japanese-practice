@@ -235,6 +235,11 @@
   .vocablist{list-style:none;padding:0;margin:.3rem 0 .8rem}
   .vocablist li{padding:.55rem 0;border-top:1px solid var(--border);font-size:1.05rem;line-height:1.5}
   .vocablist .vw{font-size:1.3rem;font-weight:700}
+  .bar.warn>i{background:var(--warn)}
+  .bar.bad>i{background:var(--bad)}
+  .weakrow .bar{margin-top:.45rem}
+  .weakrow .acc{font-size:1.25rem;font-weight:800;white-space:nowrap}
+  .bookprog{color:var(--dim);font-size:.88rem}
   @media (prefers-reduced-motion: reduce){*{transition:none!important}}
 </style>
 </head>
@@ -324,6 +329,7 @@ function defaultState() {
   return {
     v: 1, fontScale: 1.1, autoAudio: true, soundFx: true, introSeen: false,
     items: {}, days: {}, daily: null, session: null,
+    vocabBook: {}, vocabDone: 0,
     extraCfg: { level: "N5", kind: "mixed", count: 15 },
     lastBackupAt: null, updatedAt: 0
   };
@@ -341,6 +347,7 @@ function loadState() {
         if (["N5", "N4", "all"].indexOf(state.extraCfg.level) < 0) state.extraCfg.level = "N5";
         if ([15, 30, 45].indexOf(+state.extraCfg.count) < 0) state.extraCfg.count = 15;
         if (typeof state.soundFx !== "boolean") state.soundFx = true;
+        normalizeVocabBook();
       }
     }
     localStorage.setItem(STORE_KEY + "-probe", "1");
@@ -361,6 +368,87 @@ function statusOf(id) {
   return "learning";
 }
 var STATUS_LABEL = { unseen: "未練", learning: "練習中", weak: "待複習", mastered: "已熟練" };
+
+/* ---------- 生詞本 ----------
+   自動收集，不用另外操作，也不在首頁增加口：
+   ・單字／漢字答錯，直接收進來；
+   ・閱讀時點開「生詞注釋」（代表真的看不懂），或閱讀答錯，
+     把注釋裡還沒熟練的詞收進來。閱讀答對又沒點開注釋就不收，
+     不然每篇灌進來快十個詞，生詞本只會越積越多、永遠練不完。
+   收進來的詞會排進之後練習的優先序（見 composeKind），
+   在不同兩天都答對就自動畢業、從清單消失。
+   舊紀錄相容：以前的存檔沒有 vocabBook，補成空的；
+   以前答錯過的單字／漢字會在開啟時自動補收進來。 */
+function normalizeVocabBook() {
+  if (!state.vocabBook || typeof state.vocabBook !== "object" ||
+      Array.isArray(state.vocabBook)) state.vocabBook = {};
+  if (typeof state.vocabDone !== "number" || !(state.vocabDone >= 0)) state.vocabDone = 0;
+  Object.keys(state.vocabBook).forEach(function (key) {
+    var e = state.vocabBook[key];
+    if (!e || typeof e !== "object" || !e.t || !BY_ID[key]) {
+      delete state.vocabBook[key];
+      return;
+    }
+    if (!Array.isArray(e.cd)) e.cd = [];
+  });
+}
+function collectVocab(item, src) {
+  if (!item || (item.kind !== "vocab" && item.kind !== "kanji")) return false;
+  /* 已經熟練的詞不用再收；答錯時狀態已變待複習，不會被這條擋下。 */
+  if (src === "reading" && statusOf(item.id) === "mastered") return false;
+  var t = today(), e = state.vocabBook[item.id];
+  if (e) {
+    e.last = t;
+    if (src === "wrong") e.wrong = true;
+    return false;
+  }
+  state.vocabBook[item.id] = {
+    t: item.title, r: item.reading, m: item.meaning, k: item.kind,
+    src: src, wrong: src === "wrong", added: t, last: t, cd: []
+  };
+  return true;
+}
+/* 閱讀注釋的詞：只收題庫裡有單字／漢字題的詞，這樣之後才排得進練習、
+   答對兩天能畢業；注釋補充詞表裡題庫沒有的詞只供當下看懂，不收進來
+   變成永遠畢業不了的清單。優先收待複習／沒練過的長詞。 */
+function collectReadingNotes(item, limit) {
+  var rank = { weak: 0, unseen: 1, learning: 2, mastered: 3 };
+  var notes = readingNotes(item).filter(function (n) { return n.id; })
+    .sort(function (a, b) {
+      var ra = rank[statusOf(a.id)], rb = rank[statusOf(b.id)];
+      return ra - rb || b.title.length - a.title.length || a.pos - b.pos;
+    });
+  if (limit) notes = notes.slice(0, limit);
+  var added = 0;
+  notes.forEach(function (n) {
+    if (collectVocab(BY_ID[n.id], "reading")) added++;
+  });
+  return added;
+}
+function seedVocabBookFromWeak() {
+  var changed = false;
+  Object.keys(state.items).forEach(function (id) {
+    var item = BY_ID[id];
+    if (item && (item.kind === "vocab" || item.kind === "kanji") &&
+        statusOf(id) === "weak" && !state.vocabBook[id]) {
+      collectVocab(item, "wrong");
+      var e = state.vocabBook[id], r = rec(id);
+      if (e && r && r.last) { e.added = r.last; e.last = r.last; }
+      changed = true;
+    }
+  });
+  return changed;
+}
+function vocabEntries() {
+  return Object.keys(state.vocabBook).map(function (id) {
+    return { id: id, e: state.vocabBook[id], item: BY_ID[id] };
+  }).filter(function (x) { return x.item; })
+    .sort(function (a, b) {
+      if (a.e.added !== b.e.added) return a.e.added < b.e.added ? -1 : 1;
+      if ((a.e.last || "") !== (b.e.last || "")) return a.e.last < b.e.last ? -1 : 1;
+      return a.id < b.id ? -1 : 1;
+    });
+}
 
 function stats() {
   var s = { attempted: 0, mastered: 0, weak: 0, totalAnswered: 0, totalCorrect: 0,
@@ -428,12 +516,16 @@ function makeSession(type, label, ids, cfg) {
 }
 function kindPools(kind, exclude, level) {
   var t = today();
-  var pools = { weak: [], due: [], unseen: [], learning: [], mastered: [] };
+  var pools = { weak: [], due: [], book: [], unseen: [], learning: [], mastered: [] };
   BY_KIND[kind].forEach(function (it, idx) {
     if (exclude[it.id]) return;
     if (level !== "all" && it.level !== level) return;
     var st = statusOf(it.id), r = rec(it.id);
-    var entry = { id: it.id, idx: idx, last: (r && r.last) || "" };
+    var entry = { id: it.id, idx: idx, last: (r && r.last) || "",
+                  added: (state.vocabBook[it.id] || {}).added || "" };
+    /* 生詞本的詞另外排一池：就算它已經算「已熟練」，
+       生詞本還沒在不同兩天答對確認完之前，都要排得進練習才能畢業。 */
+    if (state.vocabBook[it.id]) pools.book.push(entry);
     if (st === "weak") pools.weak.push(entry);
     else if (st === "unseen") pools.unseen.push(entry);
     else if (st === "mastered") pools.mastered.push(entry);
@@ -441,6 +533,11 @@ function kindPools(kind, exclude, level) {
        不然它排在幾百題新題後面，已熟練永遠累積不起來。 */
     else if (r && (r.cd || []).some(function (d) { return d < t; })) pools.due.push(entry);
     else pools.learning.push(entry);
+  });
+  pools.book.sort(function (a, b) {
+    if (a.added !== b.added) return a.added < b.added ? -1 : 1;
+    if (a.last !== b.last) return a.last < b.last ? -1 : 1;
+    return a.idx - b.idx;
   });
   ["weak", "due", "learning", "mastered"].forEach(function (k) {
     pools[k].sort(function (a, b) {
@@ -453,6 +550,10 @@ function kindPools(kind, exclude, level) {
 function composeKind(kind, count, exclude, level) {
   function pick(pools, already, want) {
     var reserve = count >= 3 ? Math.max(1, Math.floor(count / 3)) : 0;
+    /* 生詞本只佔單字／漢字名額的三分之一左右（每日各 3 題時占 1 題），
+       優先出現但不擋住新題往前推進；待複習跟隔天確認還是排在它前面。 */
+    var bookReserve = (kind === "vocab" || kind === "kanji")
+      ? Math.max(1, Math.floor(count / 3)) : 0;
     var out = [];
     function take(list, limit) {
       list.forEach(function (e) {
@@ -461,9 +562,11 @@ function composeKind(kind, count, exclude, level) {
     }
     take(pools.weak, Math.max(0, want - Math.min(reserve, pools.due.length)));
     take(pools.due, Math.min(want, out.length + reserve));
+    take(pools.book, Math.min(want, out.length + bookReserve));
     take(pools.unseen, want);
     take(pools.weak, want);
     take(pools.due, want);
+    take(pools.book, want);
     take(pools.learning, want);
     take(pools.mastered, want);
     return out;
@@ -511,6 +614,74 @@ function composeExtra(cfg) {
   });
   return ids;
 }
+/* ---------- 弱點分析 ----------
+   直接用既有作答紀錄算，不用另外設定：各科正確率、常錯類型
+   （文法點／單字主題／閱讀聽力題型）、常錯題目。
+   收合在「我的紀錄與備份」的進度區，首頁不增加口。 */
+function weaknessStats() {
+  var byKind = {}, byCat = {}, wrongItems = [];
+  KINDS.forEach(function (kind) {
+    byKind[kind] = { kind: kind, a: 0, c: 0, w: 0, weak: 0 };
+  });
+  ITEMS.forEach(function (it) {
+    var r = rec(it.id);
+    if (statusOf(it.id) === "weak") byKind[it.kind].weak++;
+    if (!r || !r.a) return;
+    var k = byKind[it.kind];
+    k.a += r.a; k.c += r.c || 0; k.w += r.w || 0;
+    if (r.w > 0) {
+      wrongItems.push({ item: it, a: r.a, w: r.w, lastOk: r.lastOk, last: r.last || "" });
+      if (it.kind !== "kanji") { /* 漢字分類只有一種，跟各科正確率重複，不列 */
+        var key = it.kind + "|" + it.category;
+        var cat = byCat[key] || (byCat[key] =
+          { kind: it.kind, category: it.category, a: 0, c: 0, w: 0 });
+        cat.a += r.a; cat.c += r.c || 0; cat.w += r.w || 0;
+      }
+    } else if (it.kind !== "kanji") {
+      var key2 = it.kind + "|" + it.category;
+      var cat2 = byCat[key2] || (byCat[key2] =
+        { kind: it.kind, category: it.category, a: 0, c: 0, w: 0 });
+      cat2.a += r.a; cat2.c += r.c || 0;
+    }
+  });
+  var cats = Object.keys(byCat).map(function (key) { return byCat[key]; })
+    .filter(function (cat) { return cat.w > 0; })
+    .sort(function (x, y) {
+      return y.w - x.w || (x.c / x.a) - (y.c / y.a) || y.a - x.a;
+    }).slice(0, 4);
+  wrongItems.sort(function (x, y) {
+    return y.w - x.w ||
+      ((x.lastOk === false ? 0 : 1) - (y.lastOk === false ? 0 : 1)) ||
+      y.a - x.a || (x.last < y.last ? 1 : -1);
+  });
+  var weakest = null;
+  KINDS.forEach(function (kind) {
+    var k = byKind[kind];
+    if (k.a < 5) return;
+    if (!weakest || k.c / k.a < weakest.c / weakest.a ||
+        (k.c / k.a === weakest.c / weakest.a && k.w > weakest.w)) weakest = k;
+  });
+  return { byKind: byKind, cats: cats,
+           items: wrongItems.slice(0, 4), weakestKind: weakest ? weakest.kind : null };
+}
+/* 點常錯類型／常錯題目直接加練：那一類（或那一題排第一）先出，
+   不夠 15 題再用同科的題目補滿，排題優先序跟平常加練一樣。 */
+function weaknessSessionIds(kind, category, firstId) {
+  var ids = [], seen = {};
+  function push(id) {
+    if (id && BY_ID[id] && !seen[id] && ids.length < 15) { seen[id] = 1; ids.push(id); }
+  }
+  push(firstId);
+  if (category) {
+    prioritySort(BY_KIND[kind].filter(function (it) {
+      return it.category === category;
+    })).forEach(function (it) { push(it.id); });
+  }
+  if (ids.length < 15) {
+    composeKind(kind, 15, seen, "all").forEach(push);
+  }
+  return ids;
+}
 function weakItems() {
   return ITEMS.filter(function (it) { return statusOf(it.id) === "weak"; })
     .sort(function (a, b) {
@@ -540,6 +711,22 @@ function recordAnswer(sess, item, choice) {
   var d = state.days[t] || { answered: 0, correct: 0 };
   d.answered++; if (ok) d.correct++;
   state.days[t] = d;
+  /* 生詞本：答錯的單字／漢字自動收；閱讀答錯把注釋裡還沒熟練的詞收進來
+     （最多 6 個，先收最需要練的）；生詞在不同兩天答對就畢業。 */
+  if (!ok && (item.kind === "vocab" || item.kind === "kanji")) {
+    collectVocab(item, "wrong");
+  } else if (!ok && item.kind === "reading") {
+    collectReadingNotes(item, 6);
+  }
+  if (ok && state.vocabBook[item.id]) {
+    var bookEntry = state.vocabBook[item.id];
+    if (bookEntry.cd.indexOf(t) < 0) bookEntry.cd.push(t);
+    bookEntry.last = t;
+    if (bookEntry.cd.length >= 2) {
+      delete state.vocabBook[item.id];
+      state.vocabDone = (state.vocabDone || 0) + 1;
+    }
+  }
   if (answeredCount(sess) >= sess.ids.length) sess.done = true;
   save();
 }
@@ -837,7 +1024,9 @@ function backupSummary(st) {
     var r = st.items[id];
     if (r && r.lastOk !== false && (r.cd || []).length >= 2) mastered++;
   });
-  return { days: days, answered: answered, mastered: mastered };
+  var vocab = (st.vocabBook && typeof st.vocabBook === "object" &&
+               !Array.isArray(st.vocabBook)) ? Object.keys(st.vocabBook).length : 0;
+  return { days: days, answered: answered, mastered: mastered, vocab: vocab };
 }
 
 /* ---------- UI helpers ---------- */
@@ -1037,7 +1226,9 @@ function readingNotesHtml(item) {
   var notes = readingNotes(item);
   if (!notes.length) return "";
   return '<details class="notesbox"><summary>📖 生詞注釋（' + notes.length +
-    " 個詞）— 看不懂再點開</summary>" + vocabListHtml(notes) + "</details>";
+    " 個詞）— 看不懂再點開</summary>" + vocabListHtml(notes) +
+    '<p class="dim small">點開後，裡面還沒熟練的詞會自動收進生詞本，' +
+    "之後練習會優先出現，不同兩天答對就畢業。</p></details>";
 }
 function answerDetailHtml(item, options, chosen) {
   var head, btn;
@@ -1215,7 +1406,7 @@ function renderHome() {
         '<span class="t">查題庫</span><br><span class="s">' + ITEMS.length +
         ' 題慢慢看，每題都能聽發音</span></span><span class="chev">›</span></button>' +
       '<button type="button" data-action="goto-records"><span class="ico">💾</span><span>' +
-        '<span class="t">我的紀錄與備份</span><br><span class="s">看進度、調字體大小、下載／還原 JSON 備份檔</span></span><span class="chev">›</span></button>' +
+        '<span class="t">我的紀錄與備份</span><br><span class="s">看進度、弱點分析與生詞本、調字體大小、備份</span></span><span class="chev">›</span></button>' +
     "</nav>" + introHtml + homeTipHtml +
     '<p class="dim small" style="text-align:center">進度會自動存在這支手機裡，關掉重開還在。' +
     '換手機或清除瀏覽紀錄前，請先到「我的紀錄與備份」下載 JSON 備份檔收好。</p>';
@@ -1373,7 +1564,8 @@ function extraSetupHtml() {
     "進度跟今天的練習共通。</p>" +
     '<details class="help" style="margin:.6rem 0"><summary>加練怎麼排題？</summary>' +
     '<p class="dim">先排答錯過的待複習，並保留名額給「答對過一次、等隔天確認」的題，' +
-    "這樣已熟練才會累積；再排沒練過的新題。今天答對過的先不重複，" +
+    "這樣已熟練才會累積；生詞本的詞也會優先排進單字／漢字的一部分名額，" +
+    "再排沒練過的新題。今天答對過的先不重複，" +
     "今天答錯的下一輪還會再出現，直到答對。</p></details>" +
     '<button type="button" class="btn" data-action="start-extra">▶ 開始加練</button>';
 }
@@ -1449,6 +1641,94 @@ function renderLibrary() {
     if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch (e) {} }
   });
 }
+/* 弱點分析與生詞本都收合在進度區，平常不佔版面、不用另外操作；
+   點開才看，點一科／常錯類型／常錯題目就直接加練。 */
+function weaknessHtml() {
+  var ws = weaknessStats();
+  var totalA = KINDS.reduce(function (n, kind) { return n + ws.byKind[kind].a; }, 0);
+  var head = '<details class="help"><summary>🎯 弱點分析' +
+    (ws.weakestKind ? "（先加強" + KIND_SHORT[ws.weakestKind] + "）" : "") +
+    "</summary>";
+  if (!totalA) {
+    return head + '<p class="dim">先練幾題，這裡會自動整理哪一科、哪種題目最常錯，' +
+      "不用另外設定。之後點一科就能直接加練那一科。</p></details>";
+  }
+  var kindRows = KINDS.map(function (kind) {
+    var k = ws.byKind[kind];
+    var pct = k.a ? Math.round(k.c / k.a * 100) : 0;
+    var barCls = !k.a || k.a < 5 ? "" : pct >= 80 ? " good" : pct >= 60 ? " warn" : " bad";
+    return '<button type="button" class="rowbtn weakrow" data-action="weak-kind" data-kind="' +
+      kind + '" aria-label="直接加練' + KIND_LABEL[kind] + ' 15 題">' +
+      '<span class="main"><span class="w">' + KIND_LABEL[kind] + "</span>" +
+      (ws.weakestKind === kind ? ' <span class="chip weak">先加強這一科</span>' : "") +
+      '<br><span class="sub">' +
+      (k.a ? "答了 " + k.a + " 題・錯 " + k.w + " 次・待複習 " + k.weak + " 題" +
+             (k.a < 5 ? "（題數還少，先參考）" : "")
+           : "還沒練過，點了直接開始這一科") +
+      '</span><span class="bar' + barCls + '" style="display:block">' +
+      '<i style="width:' + pct + '%"></i></span></span>' +
+      '<span class="acc">' + (k.a ? pct + "%" : "—") + "</span>" +
+      '<span class="chev dim">›</span></button>';
+  }).join("");
+  var catRows = ws.cats.map(function (cat) {
+    var pct = cat.a ? Math.round(cat.c / cat.a * 100) : 0;
+    return '<button type="button" class="rowbtn" data-action="weak-cat" data-kind="' +
+      cat.kind + '" data-cat="' + esc(cat.category) +
+      '" aria-label="直接加練常錯類型：' + esc(cat.category) + '">' +
+      '<span class="main"><span class="w">' + esc(cat.category) + "</span><br>" +
+      '<span class="sub">' + KIND_LABEL[cat.kind] + "・答了 " + cat.a +
+      " 題・錯 " + cat.w + " 次・正確率 " + pct + '%</span></span>' +
+      '<span class="chev dim">›</span></button>';
+  }).join("");
+  var itemRows = ws.items.map(function (x) {
+    var it = x.item;
+    return '<button type="button" class="rowbtn" data-action="weak-item" data-id="' + it.id +
+      '" aria-label="直接加練常錯題目：' + esc(itemTitle(it)) + '">' +
+      '<span class="main"><span class="w jp">' + esc(itemTitle(it)) + "</span><br>" +
+      '<span class="sub">' + it.level + " " + KIND_LABEL[it.kind] + "・" +
+      esc(it.category) + "・錯 " + x.w + " 次／答了 " + x.a + ' 題</span></span>' +
+      '<span class="chev dim">›</span></button>';
+  }).join("");
+  return head +
+    '<p class="dim">各科正確率照全部作答次數算。點一科、一個常錯類型或一題，' +
+    "就直接加練 15 題（點的那一題會排第一個），進度跟今天的練習共通。</p>" +
+    kindRows +
+    (catRows ? "<h3 style=\"margin-top:1rem\">常錯類型</h3>" + catRows : "") +
+    (itemRows ? "<h3 style=\"margin-top:1rem\">常錯題目</h3>" + itemRows : "") +
+    "</details>";
+}
+function vocabBookHtml() {
+  var entries = vocabEntries();
+  var head = '<details class="help"><summary>📒 生詞本（' + entries.length + " 個詞" +
+    (state.vocabDone ? "・已畢業 " + state.vocabDone + " 個" : "") + "）</summary>";
+  var intro = '<p class="dim">不用自己加：閱讀時點開生詞注釋、閱讀答錯，' +
+    "或單字／漢字答錯，還沒熟練的詞會自動收進來。之後練習會優先排進去，" +
+    "在不同兩天都答對就自動畢業。</p>";
+  if (!entries.length) {
+    return head + intro + '<p class="dim">目前是空的，代表還沒有需要特別記的詞，照常練就好。</p></details>';
+  }
+  var shown = entries.slice(0, 30);
+  var rows = shown.map(function (x) {
+    var e = x.e, it = x.item;
+    var src = e.src === "reading"
+      ? (e.wrong ? "閱讀生詞・答錯過" : "閱讀生詞")
+      : "答錯單字";
+    var prog = (e.cd || []).length >= 1
+      ? "已在 1 天答對，再隔一天答對就畢業"
+      : "還沒答對確認過";
+    return '<li><span class="jp vw">' + esc(e.t || it.title) + '</span> ' +
+      '<span class="jp dim">' + esc(e.r || it.reading) + "</span><br>" +
+      esc(e.m || it.meaning) +
+      '<br><span class="bookprog">' + it.level + " " + KIND_LABEL[it.kind] +
+      "・" + src + "・" + prog + "</span></li>";
+  }).join("");
+  return head + intro + '<ul class="vocablist">' + rows + "</ul>" +
+    (entries.length > shown.length
+      ? '<p class="dim small">先顯示最先要練的 ' + shown.length +
+        " 個，其餘 " + (entries.length - shown.length) + " 個會依序排進練習。</p>"
+      : "") +
+    "</details>";
+}
 function renderRecords() {
   var s = stats(), t = today();
   var weekHtml = "";
@@ -1483,6 +1763,7 @@ function renderRecords() {
       '<div class="legend"><span><span class="sw" style="background:var(--accent);opacity:.35"></span>練過</span>' +
       '<span><span class="sw" style="background:var(--good)"></span>已熟練</span></div>' +
       '<p class="dim small">「已熟練」＝同一題在不同兩天都答對。慢慢來，每天 15 題就很好了。</p></section>' +
+    weaknessHtml() + vocabBookHtml() +
     '<section class="card"><h2>字體大小</h2>' +
       segHtml("font", [[1, "一般"], [1.1, "大"], [1.25, "特大"]], state.fontScale) +
       "<h2>發音</h2>" +
@@ -1554,7 +1835,8 @@ function confirmRestore(text) {
     "<p>這份備份是 <strong>" + when + "</strong> 做的，裡面有：</p>" +
     "<ul class=\"steps\"><li>練習過 " + sum.days + " 天</li>" +
     "<li>總共答了 " + sum.answered + " 題</li>" +
-    "<li>已熟練 " + sum.mastered + " 題</li></ul>" +
+    "<li>已熟練 " + sum.mastered + " 題</li>" +
+      (sum.vocab ? "<li>生詞本 " + sum.vocab + " 個詞</li>" : "") + "</ul>" +
     "<p><strong>還原後，這支手機目前的紀錄會被這份備份蓋掉。</strong></p>" +
     '<button type="button" class="btn" data-action="restore-confirm">確定還原</button>' +
     '<button type="button" class="btn ghost" data-action="modal-close">先不要</button>');
@@ -1567,6 +1849,8 @@ function doRestore() {
   if (["mixed"].concat(KINDS).indexOf(state.extraCfg.kind) < 0) state.extraCfg.kind = "mixed";
   if (typeof state.soundFx !== "boolean") state.soundFx = keepSound;
   if (!state.fontScale) state.fontScale = keepFont;
+  normalizeVocabBook();
+  seedVocabBookFromWeak();
   pendingRestore = null;
   save();
   closeModal();
@@ -1597,6 +1881,18 @@ function startExtraSession(cfg) {
   save(); openSession("session");
 }
 document.addEventListener("click", function (ev) {
+  /* 點開閱讀生詞注釋＝真的看不懂，自動把還沒熟練的詞收進生詞本；
+     不跳提示、不多一步操作，收合起來時不重複收。 */
+  var notesSummary = ev.target.closest ? ev.target.closest(".notesbox summary") : null;
+  if (notesSummary && view.name === "quiz") {
+    var notesBox = notesSummary.parentElement;
+    if (notesBox && !notesBox.open) {
+      var quizSess = currentSession();
+      var quizItem = quizSess ? BY_ID[quizSess.ids[quizSess.pos]] : null;
+      if (quizItem && quizItem.kind === "reading" &&
+          collectReadingNotes(quizItem, 0) > 0) save();
+    }
+  }
   var listen = ev.target.closest("[data-listen]");
   if (listen) { playAudio(listen.getAttribute("data-listen")); return; }
   var el = ev.target.closest("[data-action]");
@@ -1621,6 +1917,27 @@ document.addEventListener("click", function (ev) {
       break;
     }
     case "goto-review": go("review"); break;
+    case "weak-kind": {
+      stopSpeech();
+      startExtraSession({ level: "all", kind: el.getAttribute("data-kind"), count: 15 });
+      break;
+    }
+    case "weak-cat":
+    case "weak-item": {
+      stopSpeech();
+      var weakKind = el.getAttribute("data-kind");
+      var weakFirstId = el.getAttribute("data-id");
+      var weakItem = weakFirstId ? BY_ID[weakFirstId] : null;
+      if (weakItem) weakKind = weakItem.kind;
+      var weakIds = weaknessSessionIds(
+        weakKind,
+        el.getAttribute("data-cat") || (weakItem ? weakItem.category : null),
+        weakFirstId);
+      state.session = makeSession("extra",
+        "弱點加練・" + KIND_SHORT[weakKind], weakIds, null);
+      save(); openSession("session");
+      break;
+    }
     case "goto-library": go("library"); break;
     case "goto-records": go("records"); break;
     case "seg": {
@@ -1723,7 +2040,7 @@ document.addEventListener("click", function (ev) {
     case "restore-confirm": doRestore(); break;
     case "reset-ask":
       showModal("<h2>真的要清除全部紀錄嗎？</h2>" +
-        "<p>練習天數、熟練進度、待複習都會不見，<strong>沒辦法復原</strong>（除非你有先備份）。</p>" +
+        "<p>練習天數、熟練進度、待複習、生詞本都會不見，<strong>沒辦法復原</strong>（除非你有先備份）。</p>" +
         '<button type="button" class="btn danger" data-action="reset-confirm">確定清除，重新開始</button>' +
         '<button type="button" class="btn ghost" data-action="modal-close">先不要</button>');
       break;
@@ -1742,6 +2059,7 @@ document.addEventListener("click", function (ev) {
 
 /* ---------- init ---------- */
 loadState();
+if (seedVocabBookFromWeak()) save();
 ensureDaily();
 render();
 /* Progress is saved to this phone's browser storage on every answer;
