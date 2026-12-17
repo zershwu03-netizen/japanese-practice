@@ -224,6 +224,17 @@
   .hidden{display:none!important}
   .resultbig{text-align:center;padding:.6rem 0}
   .resultbig .score{font-size:2.6rem;font-weight:800;line-height:1.2}
+  .countrow{display:flex;gap:.6rem;margin:.6rem 0}
+  .countrow .btn{flex:1;padding:.8rem .3rem}
+  .notesbox{background:var(--surface);border:2px solid var(--border);border-radius:14px;
+    padding:.2rem .95rem;margin:.85rem 0;text-align:left}
+  .notesbox summary{font-size:1.05rem;font-weight:800;padding:.75rem 0;cursor:pointer;list-style:none;min-height:3rem}
+  .notesbox summary::-webkit-details-marker{display:none}
+  .notesbox summary::after{content:" ▾";color:var(--dim)}
+  .notesbox[open] summary::after{content:" ▴"}
+  .vocablist{list-style:none;padding:0;margin:.3rem 0 .8rem}
+  .vocablist li{padding:.55rem 0;border-top:1px solid var(--border);font-size:1.05rem;line-height:1.5}
+  .vocablist .vw{font-size:1.3rem;font-weight:700}
   @media (prefers-reduced-motion: reduce){*{transition:none!important}}
 </style>
 </head>
@@ -408,12 +419,12 @@ function optionsFor(item, seed) {
   }
   return seededShuffle([item.answer].concat(distractors), seed + "|order");
 }
-function makeSession(type, label, ids) {
+function makeSession(type, label, ids, cfg) {
   var seed = type + "|" + today() + "|" + Date.now();
   var options = {};
   ids.forEach(function (id) { options[id] = optionsFor(BY_ID[id], seed + "|" + id); });
   return { type: type, label: label, date: today(), ids: ids, pos: 0,
-           answers: {}, options: options, seed: seed, done: false };
+           answers: {}, options: options, seed: seed, done: false, cfg: cfg || null };
 }
 function kindPools(kind, exclude, level) {
   var t = today();
@@ -691,13 +702,65 @@ function listenBtn(id, label, big) {
 /* 答對答錯音效：WebAudio 小聲提示音，不需要音檔。
    答對是上揚的叮、答錯是低一點的兩聲；開關在首頁，預設開。 */
 var feedbackCtx = null;
-function playFeedbackSound(correct) {
+var feedbackUnlocked = false;
+function ensureFeedbackCtx() {
   try {
     var AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    if (!feedbackCtx) feedbackCtx = new AC();
-    var ctx = feedbackCtx;
-    function schedule() {
+    if (!AC) return null;
+    if (!feedbackCtx) {
+      feedbackCtx = new AC();
+      /* iOS 切到別的 app 再回來，AudioContext 常變成 interrupted
+         （不是 suspended），舊版只處理 suspended，所以回來就沒聲音。
+         狀態一變就標記未解鎖，下一次點按重新喚醒。 */
+      if (feedbackCtx.addEventListener) {
+        feedbackCtx.addEventListener("statechange", function () {
+          if (feedbackCtx.state !== "running") feedbackUnlocked = false;
+        });
+      }
+    }
+    return feedbackCtx;
+  } catch (e) { return null; }
+}
+/* 喚醒音效引擎：在任何點按（pointerdown 比 click 早）就先建立、
+   resume 並播一小段無聲 buffer 解鎖，這樣第一次作答時引擎已經在跑，
+   聲音不會被吞掉；切 app 回來後第一次點按也會重新喚醒。 */
+function unlockFeedbackSound() {
+  var ctx = ensureFeedbackCtx();
+  if (!ctx) return;
+  try {
+    if (ctx.state !== "running") {
+      var pr = ctx.resume();
+      if (pr && pr.catch) pr.catch(function () {});
+    }
+    if (!feedbackUnlocked) {
+      var buf = ctx.createBuffer(1, 1, 22050);
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+      feedbackUnlocked = true;
+    }
+  } catch (e) { /* 音效只是輔助，失敗不能擋作答 */ }
+}
+document.addEventListener("pointerdown", unlockFeedbackSound, { passive: true });
+document.addEventListener("touchend", unlockFeedbackSound, { passive: true });
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "visible") {
+    feedbackUnlocked = false;
+    unlockFeedbackSound();
+    refreshJaVoice();
+  }
+});
+window.addEventListener("pageshow", unlockFeedbackSound);
+window.addEventListener("focus", unlockFeedbackSound);
+function playFeedbackSound(correct) {
+  var ctx = ensureFeedbackCtx();
+  if (!ctx) return;
+  var done = false;
+  function schedule() {
+    if (done) return;
+    done = true;
+    try {
       /* 答對：高音上揚叮（1046→1568Hz）；答錯：低音下沉（330→220Hz）、
          音量更大、拉更長，兩種聲音一聽就分得出來。 */
       var notes = correct ? [1046, 1568] : [330, 220];
@@ -705,21 +768,31 @@ function playFeedbackSound(correct) {
         var osc = ctx.createOscillator(), gain = ctx.createGain();
         osc.type = correct ? "sine" : "triangle";
         osc.frequency.value = freq;
-        var start = ctx.currentTime + i * (correct ? 0.11 : 0.16);
+        var start = ctx.currentTime + 0.02 + i * (correct ? 0.11 : 0.16);
         var dur = correct ? 0.2 : 0.32;
         gain.gain.setValueAtTime(correct ? 0.14 : 0.2, start);
         gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
         osc.connect(gain); gain.connect(ctx.destination);
         osc.start(start); osc.stop(start + dur + 0.02);
       });
+    } catch (e) { /* 音效只是輔助，失敗不能擋作答 */ }
+  }
+  /* 引擎還沒醒（第一次開啟、或剛切 app 回來）就等 resume 真的完成
+     才排音；等不到就不排，避免幾分鐘後突然響一聲舊的。 */
+  if (ctx.state === "running") { schedule(); return; }
+  unlockFeedbackSound();
+  try {
+    var pr = ctx.resume();
+    if (pr && pr.then) {
+      pr.then(function () {
+        if (ctx.state === "running") schedule();
+        else setTimeout(function () { if (ctx.state === "running") schedule(); }, 150);
+      }).catch(function () {
+        setTimeout(function () { if (ctx.state === "running") schedule(); }, 150);
+      });
     }
-    /* iOS 第一次播放時 AudioContext 常是 suspended，要等 resume 完成
-       再排音，否則聲音會被吞掉（答錯聽不到常是這個原因）。 */
-    if (ctx.state === "suspended") {
-      var pr = ctx.resume();
-      if (pr && pr.then) pr.then(schedule); else schedule();
-    } else schedule();
-  } catch (e) { /* 音效只是輔助，失敗不能擋作答 */ }
+  } catch (e) {}
+  setTimeout(function () { if (!done && ctx.state === "running") schedule(); }, 450);
 }
 function soundIconHtml() {
   return '<button type="button" class="soundicon' + (state.soundFx ? "" : " off") +
@@ -771,6 +844,7 @@ function backupSummary(st) {
 var app = document.getElementById("app");
 var view = { name: "home" };
 var libState = { level: "all", kind: "vocab", q: "", limit: 60, openId: null };
+var extraSetupOpen = false;
 var reviewOpenId = null;
 
 function toast(msg) {
@@ -820,6 +894,151 @@ function transcriptZhLines(item) {
   return item.sentenceZh.split(/(?=(?:男|女|情境)：)/)
     .map(function (s) { return s.trim(); }).filter(Boolean);
 }
+/* ---------- 閱讀生詞注釋 ----------
+   用題庫自己的單字／漢字詞表掃短文和問題，挑出文中的詞給讀音和中文；
+   題庫沒有的常見詞（最初、面白い等）用下面的補充詞表。
+   動詞、形容詞用詞幹比對（行きます→行く、長かった→長い），
+   單漢字詞幹要求前一個字不是漢字，避免銀行、意見這種誤判。
+   最多列 10 個，還沒熟練的詞優先，已經熟練的往後排。 */
+var READING_WORDS_EXTRA = {
+  "最初": ["さいしょ", "一開始"], "祖母": ["そぼ", "祖母"], "祖父": ["そふ", "祖父"],
+  "資料": ["しりょう", "資料"], "参加": ["さんか", "參加"], "参加者": ["さんかしゃ", "參加者"],
+  "大会": ["たいかい", "大會"], "毎朝": ["まいあさ", "每天早上"],
+  "案内": ["あんない", "導覽・通知"], "利用案内": ["りようあんない", "使用說明"],
+  "利用": ["りよう", "使用"], "最近": ["さいきん", "最近"], "半額": ["はんがく", "半價"],
+  "市場": ["いちば", "市場"], "変更": ["へんこう", "變更"], "世話": ["せわ", "照顧"],
+  "人気": ["にんき", "受歡迎"], "自分": ["じぶん", "自己"], "診断": ["しんだん", "診斷"],
+  "検診": ["けんしん", "健康檢查"], "定期検診": ["ていきけんしん", "定期健檢"],
+  "今週": ["こんしゅう", "這週"], "小説": ["しょうせつ", "小說"], "今度": ["こんど", "這次／下次"],
+  "美容院": ["びよういん", "美容院"], "大変": ["たいへん", "很辛苦／不得了"],
+  "都合": ["つごう", "方便・情況"], "先日": ["せんじつ", "前幾天"], "事前": ["じぜん", "事前"],
+  "忘年会": ["ぼうねんかい", "尾牙"], "面白い": ["おもしろい", "有趣"],
+  "食堂": ["しょくどう", "食堂"], "場所": ["ばしょ", "場所"], "試合": ["しあい", "比賽"],
+  "図書室": ["としょしつ", "圖書室"], "市民": ["しみん", "市民"],
+  "市民会館": ["しみんかいかん", "市民會館"], "注意": ["ちゅうい", "注意"],
+  "日記": ["にっき", "日記"], "漫画": ["まんが", "漫畫"], "空気": ["くうき", "空氣"],
+  "通常": ["つうじょう", "通常"], "社員": ["しゃいん", "公司職員"], "講座": ["こうざ", "講座"],
+  "中級": ["ちゅうきゅう", "中級"], "初級": ["しょきゅう", "初級"], "上級": ["じょうきゅう", "高級"],
+  "受講料": ["じゅこうりょう", "上課費用"], "返却": ["へんきゃく", "歸還"],
+  "放課後": ["ほうかご", "放學後"], "一般": ["いっぱん", "一般"], "研修": ["けんしゅう", "研修"],
+  "当日": ["とうじつ", "當天"], "発送": ["はっそう", "寄出"], "迷惑": ["めいわく", "困擾・麻煩"],
+  "電子書籍": ["でんししょせき", "電子書"], "施設": ["しせつ", "設施"],
+  "体育館": ["たいいくかん", "體育館"], "合宿": ["がっしゅく", "集訓住宿"],
+  "会場": ["かいじょう", "會場"], "納期": ["のうき", "交貨期限"],
+  "送別会": ["そうべつかい", "歡送會"], "物語": ["ものがたり", "故事"],
+  "携帯": ["けいたい", "手機"], "入口": ["いりぐち", "入口"], "水泳": ["すいえい", "游泳"],
+  "居酒屋": ["いざかや", "居酒屋"], "診察": ["しんさつ", "診察"], "演奏": ["えんそう", "演奏"],
+  "定価": ["ていか", "定價"], "数学": ["すうがく", "數學"], "開園": ["かいえん", "開園"],
+  "新鮮": ["しんせん", "新鮮"], "売店": ["ばいてん", "小賣店"], "総務部": ["そうむぶ", "總務部"],
+  "費用": ["ひよう", "費用"], "休館日": ["きゅうかんび", "休館日"], "休館": ["きゅうかん", "休館"],
+  "近所": ["きんじょ", "附近"], "時代": ["じだい", "時代"], "現像": ["げんぞう", "沖洗（照片）"],
+  "合唱団": ["がっしょうだん", "合唱團"], "面倒": ["めんどう", "麻煩"], "書道": ["しょどう", "書道"],
+  "協力": ["きょうりょく", "合作"], "感想": ["かんそう", "感想"], "偶然": ["ぐうぜん", "偶然"],
+  "電動": ["でんどう", "電動"], "体操": ["たいそう", "體操"], "中心": ["ちゅうしん", "中心"],
+  "秘訣": ["ひけつ", "秘訣"], "前日": ["ぜんじつ", "前一天"], "代表": ["だいひょう", "代表"],
+  "断水": ["だんすい", "停水"], "店主": ["てんしゅ", "店主"], "残念": ["ざんねん", "可惜"],
+  "参加費": ["さんかひ", "參加費"], "幹事": ["かんじ", "主辦人"],
+  "拝見": ["はいけん", "看（謙讓語）"], "収穫": ["しゅうかく", "收穫"],
+  "弾く": ["ひく", "彈（樂器）"], "昔": ["むかし", "以前"], "曲": ["きょく", "曲子"],
+  "通う": ["かよう", "往返・去（學校等）"], "開く": ["あく", "開（門・店）"],
+  "何時": ["なんじ", "幾點"], "何分": ["なんぷん", "幾分"], "何歳": ["なんさい", "幾歲"],
+  "何年": ["なんねん", "幾年"], "何語": ["なにご", "什麼語言"], "何匹": ["なんびき", "幾隻"],
+  "何個": ["なんこ", "幾個"], "日本": ["にほん", "日本"], "東京": ["とうきょう", "東京"],
+  "大阪": ["おおさか", "大阪"], "京都": ["きょうと", "京都"],
+  "お知らせ": ["おしらせ", "通知"], "お願い": ["おねがい", "請求・拜託"],
+  "夏休み": ["なつやすみ", "暑假"], "見込む": ["みこむ", "預計"], "長生き": ["ながいき", "長壽"],
+  "小麦粉": ["こむぎこ", "麵粉"], "会話": ["かいわ", "會話"], "上映": ["じょうえい", "上映"],
+  "全員": ["ぜんいん", "全員"], "うれしい": ["うれしい", "高興"],
+  "ください": ["ください", "請…（〜てください）"]
+};
+var noteFormsCache = null, noteFoundCache = {};
+function buildNoteForms() {
+  if (noteFormsCache) return noteFormsCache;
+  var dict = {};
+  BY_KIND.vocab.concat(BY_KIND.kanji).forEach(function (it) {
+    /* 十分在短文裡多半是「十分鐘」不是「充分」，純數字也不用注釋 */
+    if (it.title === "十分") return;
+    if (/^[一二三四五六七八九十百千万]+$/.test(it.title)) return;
+    if (!dict[it.title]) {
+      dict[it.title] = { title: it.title, reading: it.reading, meaning: it.meaning, id: it.id };
+    }
+  });
+  Object.keys(READING_WORDS_EXTRA).forEach(function (t) {
+    dict[t] = { title: t, reading: READING_WORDS_EXTRA[t][0],
+                meaning: READING_WORDS_EXTRA[t][1], id: null };
+  });
+  var forms = [];
+  Object.keys(dict).forEach(function (t) {
+    var e = dict[t];
+    forms.push({ f: t, e: e, stem: false });
+    var stem = null, hasKanji = /[\u4e00-\u9fff]/.test(t);
+    if (hasKanji && /する$/.test(t) && t.length > 2) {
+      var st = t.slice(0, -2);
+      if (!/[にをがは]$/.test(st)) stem = st;
+    } else if (hasKanji && /[くぐすつぬぶむるう]$/.test(t) && t.length >= 2) {
+      stem = t.slice(0, -1);
+    } else if (hasKanji && /い$/.test(t) && t.length >= 2) {
+      stem = t.slice(0, -1);
+    }
+    if (stem && stem !== t) forms.push({ f: stem, e: e, stem: true });
+  });
+  forms.sort(function (a, b) {
+    return b.f.length - a.f.length || (b.stem ? 1 : 0) - (a.stem ? 1 : 0);
+  });
+  noteFormsCache = forms;
+  return forms;
+}
+function readingNotes(item) {
+  if (!item || item.kind !== "reading") return [];
+  var found = noteFoundCache[item.id];
+  if (!found) {
+    var text = item.passage + "\n" + item.question;
+    var used = [], byTitle = {};
+    found = [];
+    buildNoteForms().forEach(function (form) {
+      var i = text.indexOf(form.f);
+      while (i >= 0) {
+        var ok = true, j;
+        for (j = i; j < i + form.f.length; j++) if (used[j]) ok = false;
+        if (ok && form.f.length === 1) {
+          var prev = text[i - 1] || "", next = text[i + 1] || "";
+          if (/[\u4e00-\u9fff]/.test(prev)) ok = false;
+          if (form.stem) {
+            if (!/[ぁ-んァ-ヶー]/.test(next) || "はがをにへと".indexOf(next) >= 0) ok = false;
+          } else if (/[\u4e00-\u9fff]/.test(next)) ok = false;
+        }
+        if (ok) {
+          for (j = i; j < i + form.f.length; j++) used[j] = true;
+          if (!byTitle[form.e.title]) {
+            byTitle[form.e.title] = 1;
+            found.push({ title: form.e.title, reading: form.e.reading,
+                         meaning: form.e.meaning, id: form.e.id, pos: i });
+          }
+        }
+        i = text.indexOf(form.f, i + 1);
+      }
+    });
+    noteFoundCache[item.id] = found;
+  }
+  var rank = { weak: 0, unseen: 1, learning: 2, mastered: 3 };
+  return found.slice().sort(function (a, b) {
+    var ra = rank[a.id ? statusOf(a.id) : "unseen"];
+    var rb = rank[b.id ? statusOf(b.id) : "unseen"];
+    return ra - rb || b.title.length - a.title.length || a.pos - b.pos;
+  }).slice(0, 10).sort(function (a, b) { return a.pos - b.pos; });
+}
+function vocabListHtml(notes) {
+  return '<ul class="vocablist">' + notes.map(function (n) {
+    return '<li><span class="jp vw">' + esc(n.title) + '</span> ' +
+      '<span class="jp dim">' + esc(n.reading) + "</span><br>" + esc(n.meaning) + "</li>";
+  }).join("") + "</ul>";
+}
+function readingNotesHtml(item) {
+  var notes = readingNotes(item);
+  if (!notes.length) return "";
+  return '<details class="notesbox"><summary>📖 生詞注釋（' + notes.length +
+    " 個詞）— 看不懂再點開</summary>" + vocabListHtml(notes) + "</details>";
+}
 function answerDetailHtml(item, options, chosen) {
   var head, btn;
   if (item.kind === "listening") {
@@ -833,9 +1052,11 @@ function answerDetailHtml(item, options, chosen) {
       '</span></p><h3>逐字稿</h3><div class="transcript">' + jp + zh + "</div>";
     btn = listenBtn(item.id, "再聽一次");
   } else if (item.kind === "reading") {
+    var notes = readingNotes(item);
     head = '<p class="answerline">正確答案：<span class="jp">' + esc(item.answer) +
       '</span></p><h3>短文翻譯</h3><p class="dim" style="white-space:pre-line">' +
-      esc(item.sentenceZh) + "</p>";
+      esc(item.sentenceZh) + "</p>" +
+      (notes.length ? "<h3>本篇生詞注釋</h3>" + vocabListHtml(notes) : "");
     btn = listenBtn(item.id, "聽短文");
   } else if (item.kind === "grammar") {
     head = '<p class="answerline"><span class="jp">' + esc(item.question.replace("＿＿", item.answer)) +
@@ -883,7 +1104,6 @@ function render() {
   document.documentElement.style.setProperty("--scale", state.fontScale);
   if (view.name === "quiz") renderQuiz();
   else if (view.name === "result") renderResult();
-  else if (view.name === "extra") renderExtraSetup();
   else if (view.name === "library") renderLibrary();
   else if (view.name === "review") renderReview();
   else if (view.name === "records") renderRecords();
@@ -891,19 +1111,28 @@ function render() {
   updateListenButtons();
 }
 
+function extraCountHtml(label) {
+  return '<p style="margin-top:.9rem"><strong>' + label + "</strong></p>" +
+    '<div class="countrow">' + [15, 30, 45].map(function (n) {
+      return '<button type="button" class="btn' + (n === 15 ? "" : " secondary") +
+        '" data-action="start-extra-count" data-count="' + n + '">加練 ' + n + " 題</button>";
+    }).join("") + "</div>";
+}
 function renderHome() {
   var s = stats(), daily = ensureDaily();
   var dAns = answeredCount(daily), dDone = dAns >= daily.ids.length;
-  var primary, primaryAction;
+  /* 今日練習跟加練是同一個入口：還沒練顯示開始、練一半顯示繼續、
+     做完直接變加練 15／30／45 題，進度本來就是共通的。 */
+  var mainActionHtml;
   if (dDone) {
-    primary = "✅ 今天的 15 題完成了！想再練，點下面「加練」";
-    primaryAction = "goto-extra";
+    mainActionHtml = extraCountHtml("想再練就直接加練，不用換地方：") +
+      '<button type="button" class="btn ghost" style="margin-top:.6rem" data-action="review-daily">看今天做過的題目</button>';
   } else if (dAns > 0) {
-    primary = "▶ 繼續今天的練習（已做 " + dAns + " / 15 題）";
-    primaryAction = "start-daily";
+    mainActionHtml = '<button type="button" class="btn" data-action="start-daily">' +
+      "▶ 繼續今天的練習（還剩 " + (daily.ids.length - dAns) + " 題）</button>";
   } else {
-    primary = "▶ 開始今天的練習（15 題）";
-    primaryAction = "start-daily";
+    mainActionHtml = '<button type="button" class="btn" data-action="start-daily">' +
+      "▶ 開始今天的練習（15 題）</button>";
   }
   var resumeHtml = "";
   if (state.session && !state.session.done && answeredCount(state.session) < state.session.ids.length) {
@@ -916,8 +1145,11 @@ function renderHome() {
   if (!state.introSeen) {
     introHtml = '<details class="help"><summary>第一次用？點開看怎麼練 👇</summary>' +
       '<ol class="steps"><li>點上面藍色大按鈕，開始今天的 15 題。</li>' +
-      "<li>照 JLPT 考程順序：單字・漢字・文法，再閱讀，最後聽力。聽力先點「聽對話」再選答案。</li>" +
+      "<li>照 JLPT 考程順序：單字・漢字・文法，再閱讀，最後聽力。聽力先點「聽對話」再選答案。" +
+      "閱讀有看不懂的詞，點短文下面的「生詞注釋」看讀音和意思。</li>" +
       "<li>每一題選一個答案，答完會講解為什麼，聽力還會顯示逐字稿。</li>" +
+      "<li>做完想再練，直接點「加練 15／30／45 題」接著練，進度是共通的。" +
+      "想只練某一科，點開「指定科目加練」。</li>" +
       "<li>做不完沒關係，關掉也行，下次打開同一個連結會接著做。</li></ol>" +
       '<p class="dim">紀錄會自動存在這支手機裡，關掉重開、隔天打開都還在，不用帳號、不用登入。</p>' +
       '<button type="button" class="btn secondary" data-action="intro-done">知道了，開始吧</button></details>';
@@ -954,16 +1186,21 @@ function renderHome() {
     (s.streak > 0 ? "・🔥 連續練習 " + s.streak + " 天" : "") + "</p>" +
     storageWarn +
     '<div class="compactnotice">🔊 聽發音前先檢查：iPhone 靜音關掉、音量調大。</div>' +
-    '<section class="card"><h2>今天的練習（縮小版 JLPT 考程）</h2>' +
-      '<p class="dim">言語知識 9 題 → 閱讀 3 題 → 聽力 3 題，共 15 題，不計時。</p>' +
+    '<section class="card"><h2>' +
+      (dDone ? "✅ 今天的 15 題完成了！" : "今天的練習（縮小版 JLPT 考程）") + "</h2>" +
+      '<p class="dim">言語知識 9 題 → 閱讀 3 題 → 聽力 3 題，共 15 題，不計時。' +
+      (dDone ? "加練的進度跟今天的練習共通，答錯一樣會進待複習。" : "") + "</p>" +
       '<div class="secchips">' + secChips + "</div>" +
       '<div class="bar" role="progressbar" aria-valuenow="' + dAns + '" aria-valuemin="0" aria-valuemax="15">' +
       '<i style="width:' + Math.round(dAns / 15 * 100) + '%"></i></div>' +
       '<p class="small dim">進度 ' + dAns + " / 15 題" +
       (dDone ? "，今天答對 " + correctCount(daily) + " 題 🎉" : "") + "</p>" +
-      '<button type="button" class="btn" data-action="' + primaryAction + '">' + primary + "</button>" +
-      (dDone ? '<button type="button" class="btn ghost" style="margin-top:.6rem" data-action="review-daily">看今天做過的題目</button>' : "") +
+      mainActionHtml +
     "</section>" +
+    '<details class="help" id="extra-setup"' + (extraSetupOpen ? " open" : "") + ">" +
+      "<summary>➕ 指定科目加練（想只練某一科再點開）</summary>" +
+      extraSetupHtml() +
+    "</details>" +
     '<div class="stats">' +
       '<div class="stat"><div class="n">' + s.todayAnswered + '</div><div class="l">今天答了幾題</div></div>' +
       '<div class="stat"><div class="n">' + s.mastered + '</div><div class="l">已熟練（共 ' +
@@ -971,8 +1208,6 @@ function renderHome() {
       '<div class="stat"><div class="n">' + s.weak + '</div><div class="l">待複習</div></div>' +
     "</div>" +
     '<nav class="menu">' + resumeHtml +
-      '<button type="button" data-action="goto-extra"><span class="ico">➕</span><span>' +
-        '<span class="t">加練（不限量）</span><br><span class="s">想多練就多練，可選 N5／N4、單字／漢字／文法／閱讀／聽力</span></span><span class="chev">›</span></button>' +
       '<button type="button" data-action="goto-review"><span class="ico">🔁</span><span>' +
         '<span class="t">待複習 ' + (s.weak ? '<span class="badge">' + s.weak + "</span>" : "") + '</span><br>' +
         '<span class="s">答錯過的題目，練到記住為止</span></span><span class="chev">›</span></button>' +
@@ -984,6 +1219,10 @@ function renderHome() {
     "</nav>" + introHtml + homeTipHtml +
     '<p class="dim small" style="text-align:center">進度會自動存在這支手機裡，關掉重開還在。' +
     '換手機或清除瀏覽紀錄前，請先到「我的紀錄與備份」下載 JSON 備份檔收好。</p>';
+  var extraSetup = document.getElementById("extra-setup");
+  if (extraSetup) extraSetup.addEventListener("toggle", function () {
+    extraSetupOpen = extraSetup.open;
+  });
 }
 
 function currentSession() {
@@ -1005,6 +1244,7 @@ function renderQuiz() {
       '<p class="qtext jp">' + esc(item.question) + "</p>";
   } else if (item.kind === "reading") {
     qHtml = '<div class="passage jp">' + esc(item.passage) + "</div>" +
+      readingNotesHtml(item) +
       '<p class="qtext jp">' + esc(item.question) + "</p>";
   } else if (item.kind === "grammar") {
     qHtml = '<div class="qsent jp">' + esc(item.question).replace("＿＿", '<span class="blank">＿＿</span>') + "</div>";
@@ -1091,12 +1331,14 @@ function renderResult() {
       (open ? '<div class="detail">' + answerDetailHtml(item, sess.options[id], ans ? ans.choice : null) + "</div>" : "");
   }).join("");
   var again = "";
-  if (sess.type === "extra") {
-    again = '<button type="button" class="btn" data-action="extra-again">再來一輪（同樣設定）</button>';
-  } else if (sess.type === "review") {
+  if (sess.type === "review") {
     again = '<button type="button" class="btn" data-action="goto-review">看待複習還剩多少</button>';
   } else {
-    again = '<button type="button" class="btn" data-action="goto-extra">還想練？去加練</button>';
+    again = extraCountHtml("還想練？直接加練：");
+    if (sess.type === "extra" && sess.cfg &&
+        (sess.cfg.kind !== "mixed" || sess.cfg.level !== "all")) {
+      again += '<button type="button" class="btn ghost" style="margin-top:.6rem" data-action="extra-again">再來一輪（同樣設定）</button>';
+    }
   }
   app.innerHTML =
     topbar(sess.label + "・結果") +
@@ -1118,24 +1360,22 @@ function segHtml(name, options, current) {
       '" aria-pressed="' + (String(current) === String(o[0])) + '">' + o[1] + "</button>";
   }).join("") + "</div>";
 }
-function renderExtraSetup() {
+function extraSetupHtml() {
   var cfg = state.extraCfg;
-  app.innerHTML =
-    topbar("加練（不限量）") +
-    '<section class="card"><h2>想練哪一級？</h2>' +
-      segHtml("level", [["N5", "只練 N5"], ["N4", "超前 N4"], ["all", "N5＋N4 混合"]], cfg.level) +
-      "<h2>想練哪一種？</h2>" +
-      segHtml("kind", [["mixed", "混合"], ["vocab", "單字"], ["kanji", "漢字"],
-                       ["grammar", "文法"], ["reading", "閱讀"], ["listening", "聽力"]], cfg.kind) +
-      "<h2>這一輪幾題？</h2>" +
-      segHtml("count", [[15, "15 題"], [30, "30 題"], [45, "45 題"]], cfg.count) +
-      '<p class="dim">混合照考程順序：言語知識 → 閱讀 → 聽力。做不完可以先離開，下次接著做。</p>' +
-      '<details class="help" style="margin:.6rem 0"><summary>加練怎麼排題？</summary>' +
-      '<p class="dim">先排答錯過的待複習，並保留名額給「答對過一次、等隔天確認」的題，' +
-      "這樣已熟練才會累積；再排沒練過的新題。今天答對過的先不重複，" +
-      "今天答錯的下一輪還會再出現，直到答對。</p></details>" +
-      '<button type="button" class="btn" data-action="start-extra">▶ 開始加練</button>' +
-    "</section>";
+  return "<h3>想練哪一級？</h3>" +
+    segHtml("level", [["N5", "只練 N5"], ["N4", "超前 N4"], ["all", "N5＋N4 混合"]], cfg.level) +
+    "<h3>想練哪一種？</h3>" +
+    segHtml("kind", [["mixed", "混合"], ["vocab", "單字"], ["kanji", "漢字"],
+                     ["grammar", "文法"], ["reading", "閱讀"], ["listening", "聽力"]], cfg.kind) +
+    "<h3>這一輪幾題？</h3>" +
+    segHtml("count", [[15, "15 題"], [30, "30 題"], [45, "45 題"]], cfg.count) +
+    '<p class="dim">混合照考程順序：言語知識 → 閱讀 → 聽力。做不完可以先離開，下次接著做。' +
+    "進度跟今天的練習共通。</p>" +
+    '<details class="help" style="margin:.6rem 0"><summary>加練怎麼排題？</summary>' +
+    '<p class="dim">先排答錯過的待複習，並保留名額給「答對過一次、等隔天確認」的題，' +
+    "這樣已熟練才會累積；再排沒練過的新題。今天答對過的先不重複，" +
+    "今天答錯的下一輪還會再出現，直到答對。</p></details>" +
+    '<button type="button" class="btn" data-action="start-extra">▶ 開始加練</button>';
 }
 function renderReview() {
   var weak = weakItems();
@@ -1350,6 +1590,12 @@ function openSession(type) {
   }
   render(); scrollTop();
 }
+function startExtraSession(cfg) {
+  var label = "加練・" + (cfg.level === "all" ? "N5＋N4" : cfg.level) + "・" +
+    (cfg.kind === "mixed" ? "混合" : KIND_SHORT[cfg.kind]);
+  state.session = makeSession("extra", label, composeExtra(cfg), cfg);
+  save(); openSession("session");
+}
 document.addEventListener("click", function (ev) {
   var listen = ev.target.closest("[data-listen]");
   if (listen) { playAudio(listen.getAttribute("data-listen")); return; }
@@ -1367,27 +1613,45 @@ document.addEventListener("click", function (ev) {
     case "review-daily":
       view = { name: "result", sessionType: "daily", openId: null }; render(); scrollTop(); break;
     case "resume-session": openSession("session"); break;
-    case "goto-extra": go("extra"); break;
+    case "goto-extra": {
+      extraSetupOpen = true;
+      go("home");
+      var setupEl = document.getElementById("extra-setup");
+      if (setupEl) setupEl.scrollIntoView({ block: "start" });
+      break;
+    }
     case "goto-review": go("review"); break;
     case "goto-library": go("library"); break;
     case "goto-records": go("records"); break;
     case "seg": {
       var seg = el.getAttribute("data-seg"), val = el.getAttribute("data-value");
-      if (seg === "level") state.extraCfg.level = val;
-      else if (seg === "kind") state.extraCfg.kind = val;
-      else if (seg === "count") state.extraCfg.count = +val;
+      if (seg === "level") { state.extraCfg.level = val; extraSetupOpen = true; }
+      else if (seg === "kind") { state.extraCfg.kind = val; extraSetupOpen = true; }
+      else if (seg === "count") { state.extraCfg.count = +val; extraSetupOpen = true; }
       else if (seg === "font") state.fontScale = +val;
       else if (seg === "libkind") { libState.kind = val; libState.limit = 60; libState.openId = null; }
       else if (seg === "liblevel") { libState.level = val; libState.limit = 60; libState.openId = null; }
       save(); render();
       break;
     }
-    case "start-extra": case "extra-again": {
-      var cfg = state.extraCfg;
-      var label = "加練・" + (cfg.level === "all" ? "N5＋N4" : cfg.level) + "・" +
-        (cfg.kind === "mixed" ? "混合" : KIND_SHORT[cfg.kind]);
-      state.session = makeSession("extra", label, composeExtra(cfg));
-      save(); openSession("session");
+    case "start-extra":
+      startExtraSession({ level: state.extraCfg.level, kind: state.extraCfg.kind,
+                          count: state.extraCfg.count });
+      break;
+    case "extra-again": {
+      var prevSess = currentSession();
+      startExtraSession(prevSess && prevSess.cfg ? prevSess.cfg
+        : { level: state.extraCfg.level, kind: state.extraCfg.kind,
+            count: state.extraCfg.count });
+      break;
+    }
+    case "start-extra-count": {
+      /* 快速加練照今日練習的考程排題（混合、先練完 N5 新題），
+         進度跟今日練習共通；題數記下來，指定科目那邊同步。 */
+      var count = +el.getAttribute("data-count");
+      if ([15, 30, 45].indexOf(count) < 0) count = 15;
+      state.extraCfg.count = count;
+      startExtraSession({ level: "all", kind: "mixed", count: count });
       break;
     }
     case "start-review": {
