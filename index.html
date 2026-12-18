@@ -395,7 +395,8 @@ function normalizeVocabBook() {
 function collectVocab(item, src) {
   if (!item || (item.kind !== "vocab" && item.kind !== "kanji")) return false;
   /* 已經熟練的詞不用再收；答錯時狀態已變待複習，不會被這條擋下。 */
-  if (src === "reading" && statusOf(item.id) === "mastered") return false;
+  if ((src === "reading" || src === "listening") &&
+      statusOf(item.id) === "mastered") return false;
   var t = today(), e = state.vocabBook[item.id];
   if (e) {
     e.last = t;
@@ -408,12 +409,12 @@ function collectVocab(item, src) {
   };
   return true;
 }
-/* 閱讀注釋的詞：只收題庫裡有單字／漢字題的詞，這樣之後才排得進練習、
-   答對兩天能畢業；注釋補充詞表裡題庫沒有的詞只供當下看懂，不收進來
-   變成永遠畢業不了的清單。優先收待複習／沒練過的長詞。 */
-function collectReadingNotes(item, limit) {
+/* 閱讀／聽力注釋的詞：只收題庫裡有單字／漢字題的詞，這樣之後才排得進
+   練習、答對兩天能畢業；注釋補充詞表裡題庫沒有的詞只供當下看懂，
+   不收進來變成永遠畢業不了的清單。優先收待複習／沒練過的長詞。 */
+function collectItemNotes(item, limit) {
   var rank = { weak: 0, unseen: 1, learning: 2, mastered: 3 };
-  var notes = readingNotes(item).filter(function (n) { return n.id; })
+  var notes = itemNotes(item).filter(function (n) { return n.id; })
     .sort(function (a, b) {
       var ra = rank[statusOf(a.id)], rb = rank[statusOf(b.id)];
       return ra - rb || b.title.length - a.title.length || a.pos - b.pos;
@@ -421,7 +422,7 @@ function collectReadingNotes(item, limit) {
   if (limit) notes = notes.slice(0, limit);
   var added = 0;
   notes.forEach(function (n) {
-    if (collectVocab(BY_ID[n.id], "reading")) added++;
+    if (collectVocab(BY_ID[n.id], item.kind)) added++;
   });
   return added;
 }
@@ -711,12 +712,12 @@ function recordAnswer(sess, item, choice) {
   var d = state.days[t] || { answered: 0, correct: 0 };
   d.answered++; if (ok) d.correct++;
   state.days[t] = d;
-  /* 生詞本：答錯的單字／漢字自動收；閱讀答錯把注釋裡還沒熟練的詞收進來
-     （最多 6 個，先收最需要練的）；生詞在不同兩天答對就畢業。 */
+  /* 生詞本：答錯的單字／漢字自動收；閱讀或聽力答錯，把注釋裡還沒熟練
+     的詞收進來（最多 6 個，先收最需要練的）；生詞不同兩天答對就畢業。 */
   if (!ok && (item.kind === "vocab" || item.kind === "kanji")) {
     collectVocab(item, "wrong");
-  } else if (!ok && item.kind === "reading") {
-    collectReadingNotes(item, 6);
+  } else if (!ok && (item.kind === "reading" || item.kind === "listening")) {
+    collectItemNotes(item, 6);
   }
   if (ok && state.vocabBook[item.id]) {
     var bookEntry = state.vocabBook[item.id];
@@ -1083,13 +1084,15 @@ function transcriptZhLines(item) {
   return item.sentenceZh.split(/(?=(?:男|女|情境)：)/)
     .map(function (s) { return s.trim(); }).filter(Boolean);
 }
-/* ---------- 閱讀生詞注釋 ----------
-   用題庫自己的單字／漢字詞表掃短文和問題，挑出文中的詞給讀音和中文；
-   題庫沒有的常見詞（最初、面白い等）用下面的補充詞表。
+/* ---------- 閱讀／聽力生詞注釋 ----------
+   用題庫自己的單字／漢字詞表掃閱讀短文、或聽力逐字稿，
+   挑出文中的詞給讀音和中文；題庫沒有的常見詞（最初、面白い等）
+   用下面的補充詞表。閱讀作答前可點開看；聽力只能答完後看
+   （作答前給注釋會變成用看的答題，不是在練聽力）。
    動詞、形容詞用詞幹比對（行きます→行く、長かった→長い），
    單漢字詞幹要求前一個字不是漢字，避免銀行、意見這種誤判。
    最多列 10 個，還沒熟練的詞優先，已經熟練的往後排。 */
-var READING_WORDS_EXTRA = {
+var NOTE_WORDS_EXTRA = {
   "最初": ["さいしょ", "一開始"], "祖母": ["そぼ", "祖母"], "祖父": ["そふ", "祖父"],
   "資料": ["しりょう", "資料"], "参加": ["さんか", "參加"], "参加者": ["さんかしゃ", "參加者"],
   "大会": ["たいかい", "大會"], "毎朝": ["まいあさ", "每天早上"],
@@ -1138,7 +1141,13 @@ var READING_WORDS_EXTRA = {
   "夏休み": ["なつやすみ", "暑假"], "見込む": ["みこむ", "預計"], "長生き": ["ながいき", "長壽"],
   "小麦粉": ["こむぎこ", "麵粉"], "会話": ["かいわ", "會話"], "上映": ["じょうえい", "上映"],
   "全員": ["ぜんいん", "全員"], "うれしい": ["うれしい", "高興"],
-  "ください": ["ください", "請…（〜てください）"]
+  "ください": ["ください", "請…（〜てください）"],
+  /* 分かる、空いている用完整形，避免分かりました被誤判成「分＝分鐘」、
+     空いています被誤判成「空＝天空」；後三個是聽力招呼語。 */
+  "分かる": ["わかる", "懂・知道"], "空いている": ["あいている", "空著・有空"],
+  "いらっしゃいませ": ["いらっしゃいませ", "歡迎光臨"],
+  "お待たせしました": ["おまたせしました", "讓您久等了"],
+  "ご無沙汰": ["ごぶさた", "久未聯絡"]
 };
 var noteFormsCache = null, noteFoundCache = {};
 function buildNoteForms() {
@@ -1152,9 +1161,9 @@ function buildNoteForms() {
       dict[it.title] = { title: it.title, reading: it.reading, meaning: it.meaning, id: it.id };
     }
   });
-  Object.keys(READING_WORDS_EXTRA).forEach(function (t) {
-    dict[t] = { title: t, reading: READING_WORDS_EXTRA[t][0],
-                meaning: READING_WORDS_EXTRA[t][1], id: null };
+  Object.keys(NOTE_WORDS_EXTRA).forEach(function (t) {
+    dict[t] = { title: t, reading: NOTE_WORDS_EXTRA[t][0],
+                meaning: NOTE_WORDS_EXTRA[t][1], id: null };
   });
   var forms = [];
   Object.keys(dict).forEach(function (t) {
@@ -1177,11 +1186,17 @@ function buildNoteForms() {
   noteFormsCache = forms;
   return forms;
 }
-function readingNotes(item) {
-  if (!item || item.kind !== "reading") return [];
+function itemNotes(item) {
+  if (!item || (item.kind !== "reading" && item.kind !== "listening")) return [];
   var found = noteFoundCache[item.id];
   if (!found) {
-    var text = item.passage + "\n" + item.question;
+    /* 閱讀掃短文加問題；聽力掃逐字稿（去掉男：女：情境：質問：標籤，
+       免得標籤被當成生詞），不掃問題句，免得每題都注釋「何」。 */
+    var text = item.kind === "reading"
+      ? item.passage + "\n" + item.question
+      : item.script.split("|").map(function (line) {
+          return line.replace(/^(男|女|情境|質問)：/, "");
+        }).join("\n");
     var used = [], byTitle = {};
     found = [];
     buildNoteForms().forEach(function (form) {
@@ -1223,7 +1238,7 @@ function vocabListHtml(notes) {
   }).join("") + "</ul>";
 }
 function readingNotesHtml(item) {
-  var notes = readingNotes(item);
+  var notes = itemNotes(item);
   if (!notes.length) return "";
   return '<details class="notesbox"><summary>📖 生詞注釋（' + notes.length +
     " 個詞）— 看不懂再點開</summary>" + vocabListHtml(notes) +
@@ -1239,11 +1254,20 @@ function answerDetailHtml(item, options, chosen) {
     var zh = transcriptZhLines(item).map(function (line) {
       return '<p class="zh">' + esc(line) + "</p>";
     }).join("");
+    /* 聽力生詞注釋答完才顯示（這裡是詳解，作答前不會走到），
+       收合起來不擠版面，點開看讀音和中文。 */
+    var lnotes = itemNotes(item);
     head = '<p class="answerline">正確答案：<span class="jp">' + esc(item.answer) +
-      '</span></p><h3>逐字稿</h3><div class="transcript">' + jp + zh + "</div>";
+      '</span></p><h3>逐字稿</h3><div class="transcript">' + jp + zh + "</div>" +
+      (lnotes.length
+        ? '<details class="notesbox"><summary>📖 生詞注釋（' + lnotes.length +
+          " 個詞）— 點開看讀音和意思</summary>" + vocabListHtml(lnotes) +
+          '<p class="dim small">點開後，裡面還沒熟練的詞會自動收進生詞本，' +
+          "之後練習會優先出現，不同兩天答對就畢業。</p></details>"
+        : "");
     btn = listenBtn(item.id, "再聽一次");
   } else if (item.kind === "reading") {
-    var notes = readingNotes(item);
+    var notes = itemNotes(item);
     head = '<p class="answerline">正確答案：<span class="jp">' + esc(item.answer) +
       '</span></p><h3>短文翻譯</h3><p class="dim" style="white-space:pre-line">' +
       esc(item.sentenceZh) + "</p>" +
@@ -1338,7 +1362,7 @@ function renderHome() {
       '<ol class="steps"><li>點上面藍色大按鈕，開始今天的 15 題。</li>' +
       "<li>照 JLPT 考程順序：單字・漢字・文法，再閱讀，最後聽力。聽力先點「聽對話」再選答案。" +
       "閱讀有看不懂的詞，點短文下面的「生詞注釋」看讀音和意思。</li>" +
-      "<li>每一題選一個答案，答完會講解為什麼，聽力還會顯示逐字稿。</li>" +
+      "<li>每一題選一個答案，答完會講解為什麼，聽力還會顯示逐字稿和生詞注釋。</li>" +
       "<li>做完想再練，直接點「加練 15／30／45 題」接著練，進度是共通的。" +
       "想只練某一科，點開「指定科目加練」。</li>" +
       "<li>做不完沒關係，關掉也行，下次打開同一個連結會接著做。</li></ol>" +
@@ -1701,7 +1725,7 @@ function vocabBookHtml() {
   var entries = vocabEntries();
   var head = '<details class="help"><summary>📒 生詞本（' + entries.length + " 個詞" +
     (state.vocabDone ? "・已畢業 " + state.vocabDone + " 個" : "") + "）</summary>";
-  var intro = '<p class="dim">不用自己加：閱讀時點開生詞注釋、閱讀答錯，' +
+  var intro = '<p class="dim">不用自己加：閱讀或聽力點開生詞注釋、閱讀或聽力答錯，' +
     "或單字／漢字答錯，還沒熟練的詞會自動收進來。之後練習會優先排進去，" +
     "在不同兩天都答對就自動畢業。</p>";
   if (!entries.length) {
@@ -1712,7 +1736,9 @@ function vocabBookHtml() {
     var e = x.e, it = x.item;
     var src = e.src === "reading"
       ? (e.wrong ? "閱讀生詞・答錯過" : "閱讀生詞")
-      : "答錯單字";
+      : e.src === "listening"
+        ? (e.wrong ? "聽力生詞・答錯過" : "聽力生詞")
+        : "答錯單字";
     var prog = (e.cd || []).length >= 1
       ? "已在 1 天答對，再隔一天答對就畢業"
       : "還沒答對確認過";
@@ -1881,16 +1907,17 @@ function startExtraSession(cfg) {
   save(); openSession("session");
 }
 document.addEventListener("click", function (ev) {
-  /* 點開閱讀生詞注釋＝真的看不懂，自動把還沒熟練的詞收進生詞本；
-     不跳提示、不多一步操作，收合起來時不重複收。 */
+  /* 點開生詞注釋＝真的看不懂，自動把還沒熟練的詞收進生詞本；
+     不跳提示、不多一步操作，收合起來時不重複收。
+     聽力的注釋框只在答完的詳解裡出現，作答前點不到。 */
   var notesSummary = ev.target.closest ? ev.target.closest(".notesbox summary") : null;
   if (notesSummary && view.name === "quiz") {
     var notesBox = notesSummary.parentElement;
     if (notesBox && !notesBox.open) {
       var quizSess = currentSession();
       var quizItem = quizSess ? BY_ID[quizSess.ids[quizSess.pos]] : null;
-      if (quizItem && quizItem.kind === "reading" &&
-          collectReadingNotes(quizItem, 0) > 0) save();
+      if (quizItem && (quizItem.kind === "reading" || quizItem.kind === "listening") &&
+          collectItemNotes(quizItem, 0) > 0) save();
     }
   }
   var listen = ev.target.closest("[data-listen]");
